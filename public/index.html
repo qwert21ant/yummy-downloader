@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Аниме офлайн</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Аниме офлайн</h1>
+    <p>Сохраните серию с YummyAnime в MP4.</p>
+  </header>
+  <form id="lookup">
+    <label for="url">Ссылка на аниме</label>
+    <div class="input-row">
+      <input id="url" type="url" placeholder="https://ru.yummyani.me/catalog/item/…" required>
+      <button>Открыть серии</button>
+    </div>
+  </form>
+  <p id="notice" role="status" hidden></p>
+  <section id="selection" hidden>
+    <img id="poster" alt="" hidden>
+    <div>
+      <h2 id="title"></h2>
+      <p id="empty" hidden>Для этого аниме нет серий в плеере Alloha.</p>
+      <form id="choose">
+        <div class="choices">
+          <label>Серия<select id="episode"></select></label>
+          <label>Озвучка<select id="dub"></select></label>
+        </div>
+        <button>Проверить форматы</button>
+      </form>
+      <form id="download" hidden>
+        <label>Разрешение и кодеки<select id="format"></select></label>
+        <button>Скачать MP4</button>
+      </form>
+    </div>
+  </section>
+  <section id="queue" hidden>
+    <h2>Загрузки</h2>
+    <ul id="jobs"></ul>
+  </section>
+</main>
+</body>
+</html>

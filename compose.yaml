@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .
+    init: true
+    shm_size: 512mb
+    ports:
+      - "127.0.0.1:${HOST_PORT:-4173}:4173"
+    environment:
+      HOST_PORT: "${HOST_PORT:-4173}"
+      YANI_TOKEN: "${YANI_TOKEN:-}"
+    volumes:
+      - ./downloads:/app/downloads
