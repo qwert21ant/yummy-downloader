@@ -40,3 +40,10 @@ a { color: var(--accent); }
   #selection { grid-template-columns: 1fr; }
   #selection img { width: 84px; }
 }
+#choose .choices { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+#choose .episodes { margin-top: 10px; }
+#episode-count, #availability { margin-top: 12px; color: var(--muted); font-size: .9rem; }
+#availability summary { cursor: pointer; }
+#coverage h3 { font-size: 1rem; margin: 12px 0 4px; }
+#coverage ul { margin: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+#coverage li { padding: 0; border: 0; }

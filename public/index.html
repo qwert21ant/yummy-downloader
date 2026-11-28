@@ -25,17 +25,31 @@
     <img id="poster" alt="" hidden>
     <div>
       <h2 id="title"></h2>
-      <p id="empty" hidden>Для этого аниме нет серий в плеере Alloha.</p>
+      <p id="empty" hidden>Для этого аниме нет серий в поддерживаемых плеерах.</p>
       <form id="choose">
         <div class="choices">
-          <label>Серия<select id="episode"></select></label>
+          <label>Плеер<select id="player"></select></label>
           <label>Озвучка<select id="dub"></select></label>
+          <label>Что скачать<select id="mode">
+            <option value="one">Одну серию</option>
+            <option value="range">Диапазон</option>
+            <option value="all">Все доступные</option>
+          </select></label>
         </div>
+        <div class="choices episodes">
+          <label id="first-label"><span id="first-caption">Серия</span><select id="episode"></select></label>
+          <label id="last-label" hidden>По серию<select id="last"></select></label>
+        </div>
+        <p id="episode-count"></p>
         <button>Проверить форматы</button>
       </form>
+      <details id="availability" hidden>
+        <summary>Доступность по плеерам и озвучкам</summary>
+        <div id="coverage"></div>
+      </details>
       <form id="download" hidden>
-        <label>Разрешение и кодеки<select id="format"></select></label>
-        <button>Скачать MP4</button>
+        <label>Формат<select id="format"></select></label>
+        <button id="download-button">Скачать MP4</button>
       </form>
     </div>
   </section>

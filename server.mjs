@@ -46,8 +46,10 @@ async function loadCatalog(value) {
   const rows = videos.flatMap(video => {
     try {
       const iframe = new URL(video.iframe_url, 'https://ru.yummyani.me');
-      if (iframe.origin !== 'https://alloha.yani.tv') return [];
-      return [{ id: String(video.video_id), episode: String(video.number), dub: video.data?.dubbing?.replace(/^Озвучка /, '') || 'Без названия', duration: video.duration, iframe: iframe.href }];
+      const player = video.data?.player?.replace(/^Плеер /, '') || 'Другой';
+      const supported = (player === 'Alloha' && iframe.origin === 'https://alloha.yani.tv')
+        || (player === 'CVH' && iframe.origin === 'https://ru.yummyani.me' && iframe.pathname === '/iframeCVH.html');
+      return [{ id: String(video.video_id), episode: String(video.number), player, supported, dub: video.data?.dubbing?.replace(/^Озвучка /, '') || 'Без названия', duration: video.duration, iframe: iframe.href }];
     } catch { return []; }
   }).sort((a, b) => String(a.episode).localeCompare(String(b.episode), 'ru', { numeric: true }) || a.dub.localeCompare(b.dub, 'ru'));
   const id = randomUUID();
@@ -55,11 +57,12 @@ async function loadCatalog(value) {
   return {
     id, title: anime.title,
     poster: anime.poster?.medium ? new URL(anime.poster.medium, 'https://static.yani.tv').href : null,
-    rows: rows.map(({ id, episode, dub }) => ({ id, episode, dub }))
+    rows: rows.map(({ id, episode, dub, player, supported }) => ({ id, episode, dub, player, supported }))
   };
 }
 
-function streamOptions({ manifest, url, headers }) {
+function streamOptions({ manifest, url, headers, height, label }) {
+  if (!manifest) return [{ url, headers, height, label }];
   const rows = manifest.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const options = rows.flatMap((line, index) => {
     if (!line.startsWith('#EXT-X-STREAM-INF:') || !rows[index + 1] || rows[index + 1].startsWith('#')) return [];
@@ -76,14 +79,15 @@ function streamOptions({ manifest, url, headers }) {
 }
 
 const streams = new Map();
+let queue = Promise.resolve();
 async function inspect({ catalogId, videoId }) {
   const entry = catalog.get(catalogId);
   const video = entry?.rows.find(row => row.id === videoId);
-  if (!video) throw new Error('Сначала выберите серию и озвучку.');
+  if (!video?.supported) throw new Error('Выберите серию в поддерживаемом плеере.');
   let result;
   try {
     const args = [
-      'resolve.mjs', `https://ru.yummyani.me/catalog/item/${entry.slug}`, video.iframe
+      'resolve.mjs', `https://ru.yummyani.me/catalog/item/${entry.slug}`, video.iframe, video.player
     ];
     const options = { cwd: root, timeout: 35000 };
     const { stdout } = bundled
@@ -94,37 +98,81 @@ async function inspect({ catalogId, videoId }) {
       ], options);
     result = JSON.parse(stdout);
   } catch (error) {
-    throw new Error(error.stderr?.includes('Alloha не вернул')
-      ? 'Alloha не вернул HLS-плейлист. Попробуйте другую озвучку.'
+    throw new Error(error.stderr?.includes('STREAM_UNAVAILABLE')
+      ? `${video.player} не вернул поток. Попробуйте другую озвучку или плеер.`
       : bundled ? 'Не удалось запустить Chromium в контейнере.'
         : 'Не удалось запустить Chromium. Проверьте Docker и выполните npm ci.');
   }
   const unique = new Map(result.flatMap(streamOptions).map(option => [option.label, option]));
   const options = [...unique.values()].sort((a, b) => b.height - a.height);
   const id = randomUUID();
-  streams.set(id, { options, video, slug: entry.slug });
+  streams.set(id, { options, video, catalogId, slug: entry.slug });
   const expiry = setTimeout(() => streams.delete(id), 10 * 60 * 1000);
   expiry.unref();
   return { id, options: options.map(({ label }, index) => ({ label, index })) };
 }
 
-function download({ streamId, index }) {
-  const stream = streams.get(streamId);
-  const option = stream?.options[index];
-  if (!option) throw new Error('Обновите список доступных форматов.');
+function makeJob(stream, video = stream.video) {
   const id = randomUUID();
-  const episode = String(stream.video.episode).replace(/[^a-z0-9.-]/gi, '_');
+  const episode = video.episode.replace(/[^a-z0-9.-]/gi, '_');
   const filename = `${stream.slug}-e${episode}-${id.slice(0, 6)}.mp4`;
   const file = resolve(folder, filename);
-  const partial = file + '.part';
-  const job = { id, filename, file, status: 'running', seconds: 0, duration: stream.video.duration };
+  const job = { id, filename, file, status: 'queued', seconds: 0, duration: video.duration };
   jobs.set(id, job);
-  const headers = option.headers;
+  return job;
+}
+
+function download({ catalogId, streamId, index, lastEpisode }) {
+  const stream = streams.get(streamId);
+  catalogId ??= stream?.catalogId;
+  const option = stream?.options[index];
+  const entry = catalog.get(catalogId);
+  if (!option || !entry || stream.catalogId !== catalogId) throw new Error('Обновите список доступных форматов.');
+  const rows = new Map();
+  for (const row of entry.rows) {
+    if (row.supported && row.player === stream.video.player && row.dub === stream.video.dub && !rows.has(row.episode)) {
+      rows.set(row.episode, row);
+    }
+  }
+  const episodes = [...rows.keys()];
+  const first = episodes.indexOf(stream.video.episode);
+  const last = lastEpisode === undefined ? first : episodes.indexOf(lastEpisode);
+  if (last < first) throw new Error('Выберите корректный диапазон серий.');
+  const pending = episodes.slice(first, last + 1).map(episode => {
+    const video = episode === stream.video.episode ? stream.video : rows.get(episode);
+    return { job: makeJob(stream, video), video };
+  });
+  queue = queue.then(async () => {
+    for (const { job, video } of pending) {
+      try {
+        job.status = 'checking';
+        const fresh = await inspect({ catalogId, videoId: video.id });
+        const available = streams.get(fresh.id).options;
+        streams.delete(fresh.id);
+        const matching = available.find(item => item.label === option.label);
+        if (!matching) throw new Error('Выбранный формат недоступен для этой серии.');
+        await saveVideo(job, matching, video.player);
+      } catch (error) {
+        job.status = 'error';
+        job.message = error.message;
+      }
+    }
+  });
+  return { id: pending[0].job.id, jobs: pending.map(({ job, video }) => ({ id: job.id, episode: video.episode })) };
+}
+
+function saveVideo(job, option, player) {
+  job.status = 'running';
+  const file = job.file;
+  const partial = file + '.part';
+  const headers = player === 'Alloha'
+    ? { referer: 'https://alloha.yani.tv/', origin: 'https://alloha.yani.tv', ...option.headers }
+    : option.headers;
   const args = [
     '-nostdin', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
     '-rw_timeout', '30000000', '-user_agent', headers['user-agent'] || 'Mozilla/5.0',
-    '-referer', headers.referer || 'https://alloha.yani.tv/',
-    '-headers', `Origin: ${headers.origin || 'https://alloha.yani.tv'}\r\n`,
+    ...(headers.referer ? ['-referer', headers.referer] : []),
+    ...(headers.origin ? ['-headers', `Origin: ${headers.origin}\r\n`] : []),
     '-i', option.url, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy',
     '-movflags', '+faststart', '-f', 'mp4', partial
   ];
@@ -141,7 +189,7 @@ function download({ streamId, index }) {
   });
   process.stderr.on('data', chunk => { errorText = (errorText + chunk).slice(-4096); });
   process.once('error', error => { errorText = error.message; });
-  process.once('close', async code => {
+  return new Promise(done => process.once('close', async code => {
     try {
       if (code !== 0) throw new Error('ffmpeg');
       await rename(partial, file);
@@ -151,8 +199,8 @@ function download({ streamId, index }) {
       job.status = 'error';
       job.message = /403|404/.test(errorText) ? 'Ссылка на поток недоступна. Проверьте форматы ещё раз.' : 'Не удалось сохранить видео. Проверьте ffmpeg и соединение.';
     }
-  });
-  return { id };
+    done();
+  }));
 }
 
 const assets = new Map([
