@@ -11,7 +11,7 @@ async function request(path, data) {
   };
   const response = await fetch('/api/' + path, options);
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error);
+  if (!response.ok) throw Object.assign(new Error(result.error), { status: response.status });
   return result;
 }
 
@@ -106,12 +106,12 @@ function updateCount() {
   el('download-button').textContent = count === 1 ? 'Скачать MP4' : `Поставить в очередь (${count})`;
 }
 
-function submit(id, action) {
+function submit(id, action, onError = error => notice(error.message, true)) {
   el(id).addEventListener('submit', async event => {
     event.preventDefault();
     const button = el(id).querySelector('button');
     button.disabled = true;
-    try { await action(); } catch (error) { notice(error.message, true); }
+    try { await action(); } catch (error) { onError(error); }
     finally { button.disabled = false; }
   });
 }
@@ -171,7 +171,10 @@ submit('download', async () => {
   }
 });
 
+const tracked = new Set();
 function trackJob(id, caption) {
+  if (tracked.has(id)) return;
+  tracked.add(id);
   const item = document.createElement('li');
   const title = document.createElement('strong');
   title.textContent = caption;
@@ -190,6 +193,7 @@ function trackJob(id, caption) {
         link.href = '/api/jobs/' + id + '/file';
         link.textContent = 'Сохранить файл';
         state.replaceChildren(link);
+        refreshLibrary();
       } else if (job.status === 'error') {
         progress.remove();
         state.textContent = job.message;
@@ -205,8 +209,133 @@ function trackJob(id, caption) {
       }
     } catch (error) {
       state.textContent = error.message;
-      setTimeout(refresh, 4000);
+      if (error.status !== 404) setTimeout(refresh, 4000);
+      else progress.remove();
     }
   }
   refresh();
 }
+
+const libraryForm = el('convert');
+const settingFields = ['container', 'codec', 'width', 'height', 'videoRate', 'channels', 'audioRate', 'sampleRate'];
+const selectedFiles = new Set();
+const settingsKey = 'yummy-conversion-settings';
+
+function conversionSettings() {
+  const fields = libraryForm.elements;
+  return Object.fromEntries(settingFields.map(name => {
+    const value = fields.namedItem(name).value;
+    return [name, ['container', 'codec'].includes(name) ? value : Number(value)];
+  }));
+}
+
+function syncContainer() {
+  const { container, codec } = libraryForm.elements;
+  const avi = container.value === 'avi';
+  codec.options[1].disabled = avi;
+  if (avi) codec.value = 'mpeg4';
+  el('conversion-hint').textContent = `Звук ${avi ? 'MP3' : 'AAC'}. Пропорции сохраняются с полями по краям, если они нужны.`;
+}
+
+try {
+  const stored = JSON.parse(localStorage.getItem(settingsKey)) || {};
+  for (const name of settingFields) {
+    const field = libraryForm.elements.namedItem(name);
+    const initial = field.value;
+    if (stored[name] !== undefined) field.value = stored[name];
+    if (!field.value || !field.validity.valid) field.value = initial;
+  }
+} catch {}
+syncContainer();
+
+libraryForm.addEventListener('change', event => {
+  if (!settingFields.includes(event.target.name)) return;
+  syncContainer();
+  try { localStorage.setItem(settingsKey, JSON.stringify(conversionSettings())); } catch {}
+});
+
+function updateFileSelection() {
+  const choices = el('originals').querySelectorAll('input');
+  const count = selectedFiles.size;
+  el('select-originals').checked = choices.length > 0 && count === choices.length;
+  el('select-originals').indeterminate = count > 0 && count < choices.length;
+  el('convert-button').textContent = count ? `Перекодировать (${count})` : 'Перекодировать выбранные';
+}
+
+el('select-originals').addEventListener('change', event => {
+  selectedFiles.clear();
+  for (const field of el('originals').querySelectorAll('input')) {
+    field.checked = event.target.checked;
+    if (field.checked) selectedFiles.add(field.value);
+  }
+  updateFileSelection();
+});
+
+function fileRow(file, group) {
+  const item = document.createElement('li');
+  const link = document.createElement('a');
+  const details = document.createElement('span');
+  const { metadata } = file;
+  const name = metadata?.title ? `${metadata.title} · серия ${metadata.episode} · ${metadata.dub} (${metadata.player})` : file.name;
+  details.textContent = `${name} · ${(file.size / 1048576).toLocaleString('ru', { maximumFractionDigits: 1 })} МБ`;
+  link.href = `/api/library/${group}/${encodeURIComponent(file.name)}`;
+  link.textContent = 'Сохранить';
+  link.setAttribute('aria-label', `Сохранить ${file.name}`);
+  if (group === 'originals') {
+    const label = document.createElement('label');
+    label.className = 'file-choice';
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.value = file.name;
+    check.checked = selectedFiles.has(file.name);
+    check.addEventListener('change', () => {
+      if (check.checked) selectedFiles.add(file.name);
+      else selectedFiles.delete(file.name);
+      updateFileSelection();
+    });
+    label.append(check, details);
+    item.append(label, link);
+  } else {
+    item.append(details, link);
+  }
+  return item;
+}
+
+let libraryRequest = 0;
+async function refreshLibrary() {
+  const revision = ++libraryRequest;
+  try {
+    const { originals, converted } = await request('library');
+    if (revision !== libraryRequest) return;
+    const names = new Set(originals.map(file => file.name));
+    for (const name of selectedFiles) if (!names.has(name)) selectedFiles.delete(name);
+    el('originals').replaceChildren(...originals.map(file => fileRow(file, 'originals')));
+    el('converted').replaceChildren(...converted.map(file => fileRow(file, 'converted')));
+    el('converted-list').hidden = !converted.length;
+    libraryForm.hidden = !originals.length;
+    el('library-status').hidden = originals.length > 0;
+    el('library-status').textContent = 'Скачанные серии появятся здесь.';
+    updateFileSelection();
+  } catch (error) {
+    if (revision !== libraryRequest) return;
+    el('library-status').hidden = false;
+    el('library-status').textContent = error.message;
+  }
+}
+
+submit('convert', async () => {
+  if (!selectedFiles.size) throw new Error('Выберите хотя бы одну серию в библиотеке.');
+  const result = await request('convert', { files: [...selectedFiles], settings: conversionSettings() });
+  for (const { id, caption } of result.jobs.toReversed()) trackJob(id, caption);
+  el('library-status').textContent = `В очереди на перекодирование: ${result.jobs.length}`;
+  el('library-status').hidden = false;
+}, error => {
+  el('library-status').textContent = error.message;
+  el('library-status').hidden = false;
+});
+
+el('refresh-library').addEventListener('click', refreshLibrary);
+refreshLibrary();
+request('jobs').then(jobs => {
+  for (const { id, caption } of jobs.toReversed()) trackJob(id, caption);
+}).catch(() => {});

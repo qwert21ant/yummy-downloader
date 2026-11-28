@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createReadStream } from 'node:fs';
-import { mkdir, readFile, rename, unlink, stat } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile, rename, unlink, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -11,13 +11,14 @@ import { pipeline } from 'node:stream/promises';
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('.', import.meta.url));
 const folder = resolve(root, 'downloads');
+const converted = resolve(folder, 'converted');
 const port = Number(process.env.PORT || 4173);
 const bundled = process.env.BUNDLED_CHROMIUM === '1';
 const localPort = Number(process.env.HOST_PORT || port);
 const catalog = new Map();
 const jobs = new Map();
 const image = 'mcr.microsoft.com/playwright:v1.49.0-noble';
-await mkdir(folder, { recursive: true });
+await mkdir(converted, { recursive: true });
 
 async function api(path) {
   const headers = process.env.YANI_TOKEN ? { 'X-Application': process.env.YANI_TOKEN } : {};
@@ -53,7 +54,7 @@ async function loadCatalog(value) {
     } catch { return []; }
   }).sort((a, b) => String(a.episode).localeCompare(String(b.episode), 'ru', { numeric: true }) || a.dub.localeCompare(b.dub, 'ru'));
   const id = randomUUID();
-  catalog.set(id, { slug, rows });
+  catalog.set(id, { slug, title: anime.title, rows });
   return {
     id, title: anime.title,
     poster: anime.poster?.medium ? new URL(anime.poster.medium, 'https://static.yani.tv').href : null,
@@ -106,7 +107,7 @@ async function inspect({ catalogId, videoId }) {
   const unique = new Map(result.flatMap(streamOptions).map(option => [option.label, option]));
   const options = [...unique.values()].sort((a, b) => b.height - a.height);
   const id = randomUUID();
-  streams.set(id, { options, video, catalogId, slug: entry.slug });
+  streams.set(id, { options, video, catalogId, slug: entry.slug, title: entry.title });
   const expiry = setTimeout(() => streams.delete(id), 10 * 60 * 1000);
   expiry.unref();
   return { id, options: options.map(({ label }, index) => ({ label, index })) };
@@ -117,7 +118,8 @@ function makeJob(stream, video = stream.video) {
   const episode = video.episode.replace(/[^a-z0-9.-]/gi, '_');
   const filename = `${stream.slug}-e${episode}-${id.slice(0, 6)}.mp4`;
   const file = resolve(folder, filename);
-  const job = { id, filename, file, status: 'queued', seconds: 0, duration: video.duration };
+  const metadata = { title: stream.title, episode: video.episode, dub: video.dub, player: video.player };
+  const job = { id, filename, file, caption: `${stream.title}, серия ${video.episode}, ${video.dub} (${video.player})`, status: 'queued', seconds: 0, duration: video.duration, kind: 'download', metadata };
   jobs.set(id, job);
   return job;
 }
@@ -162,21 +164,24 @@ function download({ catalogId, streamId, index, lastEpisode }) {
 }
 
 function saveVideo(job, option, player) {
-  job.status = 'running';
-  const file = job.file;
-  const partial = file + '.part';
   const headers = player === 'Alloha'
     ? { referer: 'https://alloha.yani.tv/', origin: 'https://alloha.yani.tv', ...option.headers }
     : option.headers;
   const args = [
-    '-nostdin', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
     '-rw_timeout', '30000000', '-user_agent', headers['user-agent'] || 'Mozilla/5.0',
     ...(headers.referer ? ['-referer', headers.referer] : []),
     ...(headers.origin ? ['-headers', `Origin: ${headers.origin}\r\n`] : []),
     '-i', option.url, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy',
-    '-movflags', '+faststart', '-f', 'mp4', partial
+    '-movflags', '+faststart', '-f', 'mp4'
   ];
-  const process = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  return runFfmpeg(job, args);
+}
+
+function runFfmpeg(job, args) {
+  job.status = 'running';
+  const partial = job.file + '.part';
+  const command = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats', ...args, partial];
+  const process = spawn('ffmpeg', command, { stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   let errorText = '';
   process.stdout.on('data', chunk => {
@@ -192,15 +197,97 @@ function saveVideo(job, option, player) {
   return new Promise(done => process.once('close', async code => {
     try {
       if (code !== 0) throw new Error('ffmpeg');
-      await rename(partial, file);
+      await rename(partial, job.file);
+      if (job.metadata) {
+        await writeFile(job.file + '.json', JSON.stringify(job.metadata)).catch(() => {});
+      }
       job.status = 'done';
     } catch {
       await unlink(partial).catch(() => {});
       job.status = 'error';
-      job.message = /403|404/.test(errorText) ? 'Ссылка на поток недоступна. Проверьте форматы ещё раз.' : 'Не удалось сохранить видео. Проверьте ffmpeg и соединение.';
+      job.message = job.kind === 'convert' ? 'Не удалось перекодировать файл. Проверьте исходное видео и настройки.'
+        : /403|404/.test(errorText) ? 'Ссылка на поток недоступна. Проверьте форматы ещё раз.' : 'Не удалось сохранить видео. Проверьте ffmpeg и соединение.';
     }
     done();
   }));
+}
+
+async function libraryFiles(directory, extensions) {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const files = await Promise.all(entries.filter(entry =>
+    entry.isFile() && extensions.some(extension => entry.name.toLowerCase().endsWith(extension))
+  ).map(async entry => {
+    const file = resolve(directory, entry.name);
+    const info = await stat(file).catch(() => null);
+    if (!info) return null;
+    const metadata = await readFile(file + '.json', 'utf8').then(JSON.parse).catch(() => null);
+    return { name: entry.name, size: info.size, modified: info.mtime.toISOString(), metadata };
+  }));
+  return files.filter(Boolean).sort((a, b) => b.modified.localeCompare(a.modified));
+}
+
+function integer(value, min, max, label) {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label}: допустимо от ${min} до ${max}.`);
+  }
+  return value;
+}
+
+let conversionQueue = Promise.resolve();
+async function convert({ files, settings }) {
+  if (!Array.isArray(files) || !files.length || files.length > 200) {
+    throw new Error('Выберите от 1 до 200 исходных файлов.');
+  }
+  const originals = new Map((await libraryFiles(folder, ['.mp4'])).map(file => [file.name, file]));
+  if (!files.every(name => originals.has(name))) throw new Error('Один из исходных файлов недоступен. Обновите библиотеку.');
+
+  const { codec, container, channels, width, height, videoRate, audioRate, sampleRate } = settings || {};
+  if (!['mpeg4', 'libx264'].includes(codec) || !['mp4', 'avi'].includes(container) || ![1, 2].includes(channels)
+      || ![44100, 48000].includes(sampleRate)) throw new Error('Выберите допустимый формат видео и звука.');
+  if (container === 'avi' && codec !== 'mpeg4') throw new Error('Для AVI выберите MPEG-4 Part 2.');
+  integer(width, 16, 3840, 'Ширина');
+  integer(height, 16, 2160, 'Высота');
+  if (width % 2 || height % 2) throw new Error('Ширина и высота должны быть чётными.');
+  integer(videoRate, 64, 20000, 'Битрейт видео');
+  integer(audioRate, 32, 320, 'Битрейт звука');
+
+  const pending = [...new Set(files)].map(name => {
+    const id = randomUUID();
+    const base = name.slice(0, -4).replace(/[^a-z0-9_.-]/gi, '_').slice(0, 140);
+    const filename = `${base}-${width}x${height}-${channels === 1 ? 'mono' : 'stereo'}-${id.slice(0, 8)}.${container}`;
+    const caption = `Перекодирование: ${name}`;
+    const job = { id, filename, caption, kind: 'convert', file: resolve(converted, filename), status: 'queued', seconds: 0 };
+    jobs.set(id, job);
+    return { job, input: resolve(folder, name) };
+  });
+  conversionQueue = conversionQueue.then(async () => {
+    for (const { job, input } of pending) {
+      const { stdout } = await run('ffprobe', [
+        '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', input
+      ], { timeout: 8000 }).catch(() => ({ stdout: '' }));
+      job.duration = Number(stdout) || undefined;
+      const filter = `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+      await runFfmpeg(job, [
+        '-i', input, '-map', '0:v:0', '-map', '0:a:0?', '-vf', filter,
+        '-c:v', codec, '-pix_fmt', 'yuv420p', '-b:v', `${videoRate}k`,
+        '-c:a', container === 'avi' ? 'libmp3lame' : 'aac', '-ac', String(channels), '-ar', String(sampleRate), '-b:a', `${audioRate}k`,
+        ...(container === 'avi' ? ['-vtag', 'XVID'] : ['-movflags', '+faststart']),
+        '-f', container
+      ]);
+    }
+  });
+  return { jobs: pending.map(({ job }) => ({ id: job.id, caption: job.caption })) };
+}
+
+async function sendFile(res, file, name) {
+  const info = await stat(file);
+  const type = name.toLowerCase().endsWith('.avi') ? 'video/x-msvideo' : 'video/mp4';
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16));
+  res.writeHead(200, {
+    'Content-Type': type, 'Content-Length': info.size,
+    'Content-Disposition': `attachment; filename="episode.${type === 'video/mp4' ? 'mp4' : 'avi'}"; filename*=UTF-8''${encoded}`
+  });
+  await pipeline(createReadStream(file), res);
 }
 
 const assets = new Map([
@@ -218,7 +305,7 @@ async function body(req) {
   let content = '';
   for await (const chunk of req) {
     content += chunk;
-    if (content.length > 8192) throw new Error('Запрос слишком большой.');
+    if (content.length > 65536) throw new Error('Запрос слишком большой.');
   }
   return JSON.parse(content);
 }
@@ -233,9 +320,29 @@ createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': type + '; charset=utf-8' });
       return res.end(data);
     }
+    if (req.method === 'GET' && path === '/api/library') {
+      return json(res, 200, {
+        originals: await libraryFiles(folder, ['.mp4']),
+        converted: await libraryFiles(converted, ['.mp4', '.avi'])
+      });
+    }
+    if (req.method === 'GET' && path === '/api/jobs') {
+      return json(res, 200, [...jobs.values()].filter(job => !['done', 'error'].includes(job.status))
+        .map(({ id, caption }) => ({ id, caption })));
+    }
+    const libraryMatch = path.match(/^\/api\/library\/(originals|converted)\/([^/]+)$/);
+    if (req.method === 'GET' && libraryMatch) {
+      const output = libraryMatch[1] === 'converted';
+      const directory = output ? converted : folder;
+      const name = decodeURIComponent(libraryMatch[2]);
+      const files = await libraryFiles(directory, output ? ['.mp4', '.avi'] : ['.mp4']);
+      if (!files.some(file => file.name === name)) return json(res, 404, { error: 'Файл не найден.' });
+      return await sendFile(res, resolve(directory, name), name);
+    }
     if (req.method === 'POST' && req.headers['content-type'] === 'application/json') {
       if (path === '/api/catalog') return json(res, 200, await loadCatalog((await body(req)).url));
       if (path === '/api/formats') return json(res, 200, await inspect(await body(req)));
+      if (path === '/api/convert') return json(res, 202, await convert(await body(req)));
       if (path === '/api/download') return json(res, 202, download(await body(req)));
     }
     const match = path.match(/^\/api\/jobs\/([a-f0-9-]+)(\/file)?$/);
@@ -243,9 +350,7 @@ createServer(async (req, res) => {
       const { file, ...job } = jobs.get(match[1]);
       if (!match[2]) return json(res, 200, job);
       if (job.status !== 'done') return json(res, 409, { error: 'Файл ещё готовится.' });
-      const info = await stat(file);
-      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': info.size, 'Content-Disposition': `attachment; filename="${job.filename}"` });
-      return await pipeline(createReadStream(file), res);
+      return await sendFile(res, file, job.filename);
     }
     json(res, 404, { error: 'Страница не найдена.' });
   } catch (error) {

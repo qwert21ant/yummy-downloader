@@ -54,8 +54,41 @@
     </div>
   </section>
   <section id="queue" hidden>
-    <h2>Загрузки</h2>
+    <h2>Очередь</h2>
     <ul id="jobs"></ul>
+  </section>
+  <section id="library" aria-labelledby="library-title">
+    <div class="library-heading">
+      <h2 id="library-title">Библиотека</h2>
+      <button id="refresh-library" type="button" class="secondary">Обновить</button>
+    </div>
+    <p id="library-status" role="status">Загружаем список файлов…</p>
+    <form id="convert" hidden>
+      <fieldset>
+        <legend>Исходные серии</legend>
+        <label class="file-choice"><input type="checkbox" id="select-originals"> Выбрать все</label>
+        <ul id="originals"></ul>
+      </fieldset>
+      <fieldset>
+        <legend>Настройки копии</legend>
+        <div class="conversion-settings">
+          <label>Контейнер<select name="container"><option value="mp4">MP4</option><option value="avi">AVI</option></select></label>
+          <label>Видеокодек<select name="codec"><option value="mpeg4">MPEG-4 Part 2</option><option value="libx264">H.264</option></select></label>
+          <label>Ширина, px<input name="width" type="number" min="16" max="3840" step="2" value="320" required></label>
+          <label>Высота, px<input name="height" type="number" min="16" max="2160" step="2" value="240" required></label>
+          <label>Видеобитрейт, кбит/с<input name="videoRate" type="number" min="64" max="20000" value="400" required></label>
+          <label>Каналы<select name="channels"><option value="1">Моно</option><option value="2">Стерео</option></select></label>
+          <label>Аудиобитрейт, кбит/с<input name="audioRate" type="number" min="32" max="320" value="64" required></label>
+          <label>Частота, Гц<select name="sampleRate"><option value="44100">44 100</option><option value="48000">48 000</option></select></label>
+        </div>
+        <p id="conversion-hint">Звук AAC. Пропорции сохраняются с полями по краям, если они нужны.</p>
+        <button id="convert-button">Перекодировать выбранные</button>
+      </fieldset>
+    </form>
+    <section id="converted-list" hidden>
+      <h3>Перекодированные копии</h3>
+      <ul id="converted"></ul>
+    </section>
   </section>
 </main>
 </body>
